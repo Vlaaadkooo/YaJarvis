@@ -1248,7 +1248,10 @@ impl Voice {
                                     }),
                                 )
                                 .await?;
-                            } else {
+                            } else if !has_wire_tool_calls {
+                                // A tool call follows in this same turn. Do not mark the
+                                // turn complete before the tool has run: otherwise
+                                // single_reply sessions close before the result is spoken.
                                 self.dialog.provider_turn_complete();
                             }
                         }
