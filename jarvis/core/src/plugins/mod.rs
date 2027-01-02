@@ -586,6 +586,12 @@ pub struct Manifest {
     pub permissions: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub network_allow: Vec<String>,
+    /// Ключи настроек плагина (типа text), значения которых содержат URL серверов.
+    /// Их хосты добавляются к network_allow автоматически: пользователь вводит адрес
+    /// сервера в настройках, а не редактирует манифест. Значения проверяются как URL,
+    /// из них извлекается только хост/origin; wildcard и CIDR из настроек не принимаются.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub network_allow_from_settings: Vec<String>,
     /// Дополнительные корневые сертификаты для jarvis.fetch этого плагина. Пока только
     /// "russian_trusted" — корень Минцифры (GigaChat, Сбер, Госуслуги). Остальным плагинам и
     /// самому ядру он не доверяется.
@@ -761,6 +767,53 @@ pub(crate) fn permitted_host(host: &str, origin: &str, allowed: &[String]) -> bo
     })
 }
 
+/// Хосты/origin'ы, полученные из настроек плагина, перечисленных в
+/// `network_allow_from_settings`. Из значения извлекается только хост (или origin),
+/// поэтому из настроек нельзя получить wildcard/CIDR.
+pub(crate) fn hosts_from_settings(settings: &serde_json::Map<String, serde_json::Value>, keys: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in keys {
+        let Some(value) = settings.get(key).and_then(|v| v.as_str()) else { continue; };
+        let value = value.trim();
+        if value.is_empty() { continue; }
+        // Настройка может содержать несколько адресов через запятую/пробел.
+        for part in value.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+            let part = part.trim();
+            if part.is_empty() { continue; }
+            // Допускаем как полный URL, так и просто домен.
+            let candidate = if part.contains("://") { part.to_string() } else { format!("https://{part}") };
+            let Ok(url) = reqwest::Url::parse(&candidate) else { continue; };
+            let Some(host) = url.host_str() else { continue; };
+            if host.is_empty() { continue; }
+            // Если в настройке был полный origin с портом/схемой, сохраняем origin;
+            // иначе достаточно хоста, который совпадает независимо от порта.
+            if part.contains("://") {
+                out.push(url.origin().ascii_serialization());
+            } else {
+                out.push(host.to_ascii_lowercase());
+            }
+            if !out.contains(&host.to_ascii_lowercase()) {
+                out.push(host.to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn effective_network_allow(
+    static_rules: &[String],
+    from_settings: &[String],
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<String> {
+    let mut out = static_rules.to_vec();
+    for host in hosts_from_settings(settings, from_settings) {
+        if !out.iter().any(|r| r.eq_ignore_ascii_case(&host)) {
+            out.push(host);
+        }
+    }
+    out
+}
+
 impl Manifest {
     fn supports_streaming_stt(&self) -> bool {
         self.kind == "rust" && self.api == 2 && self.provides("stt")
@@ -868,6 +921,11 @@ impl Manifest {
         }
         if let Some(rule) = self.network_allow.iter().find(|r| network_rule(r.as_str()).is_none()) {
             return Err(format!("network_allow: некорректное правило «{rule}» — нужен хост, origin, *.домен или CIDR"));
+        }
+        for key in &self.network_allow_from_settings {
+            if !self.settings.iter().any(|s| s.key == *key) {
+                return Err(format!("network_allow_from_settings: нет настройки «{key}»"));
+            }
         }
         if self.api > PLUGIN_API {
             return Err(format!("плагин написан под API {}, а этот Джарвис знает {PLUGIN_API} — обновите Джарвиса", self.api));
